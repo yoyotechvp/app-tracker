@@ -242,13 +242,7 @@ impl RecorderHandle {
   }
 
   pub fn get_recent_records(&self, limit: usize) -> Result<Vec<EventRecord>, String> {
-    let sampled_after = self
-      .state
-      .lock()
-      .map_err(|_| "failed to lock recorder state".to_string())?
-      .last_sampled_at;
     let mut records = load_event_records(&self.event_log_path)?;
-    records.retain(|record| record.occurred_at >= sampled_after);
     records.sort_by(|a, b| b.occurred_at.cmp(&a.occurred_at));
     records.truncate(limit);
     Ok(records)
@@ -518,7 +512,7 @@ fn append_event_record(path: &Path, record: &EventRecord) -> Result<(), String> 
 
 fn should_persist_event_record(record: &EventRecord) -> bool {
   match record.action {
-    EventAction::Load | EventAction::Open => !record.app.window_title.trim().is_empty(),
+    EventAction::Open => !record.app.window_title.trim().is_empty(),
     _ => true
   }
 }
@@ -761,10 +755,7 @@ fn should_show_running_app(process: &TrackedProcess) -> bool {
 }
 
 fn seed_tracked_processes() -> Result<(HashMap<u32, TrackedProcess>, Option<u32>), String> {
-  let mut tracked_processes = scan_running_processes()?
-    .into_iter()
-    .filter(|(_, process)| !process.is_hidden)
-    .collect::<HashMap<_, _>>();
+  let mut tracked_processes = scan_running_processes()?;
   let foreground_pid = detect_foreground_process_id()?;
   let seeded_at = Utc::now();
   for process in tracked_processes.values_mut() {
