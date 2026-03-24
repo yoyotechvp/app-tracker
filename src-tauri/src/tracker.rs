@@ -242,13 +242,7 @@ impl RecorderHandle {
   }
 
   pub fn get_recent_records(&self, limit: usize) -> Result<Vec<EventRecord>, String> {
-    let sampled_after = self
-      .state
-      .lock()
-      .map_err(|_| "failed to lock recorder state".to_string())?
-      .last_sampled_at;
     let mut records = load_event_records(&self.event_log_path)?;
-    records.retain(|record| record.occurred_at >= sampled_after);
     records.sort_by(|a, b| b.occurred_at.cmp(&a.occurred_at));
     records.truncate(limit);
     Ok(records)
@@ -368,6 +362,7 @@ impl RecorderHandle {
     let mut emitted_events: Vec<EventRecord> = Vec::new();
     let mut closed_records: Vec<UsageRecord> = Vec::new();
     let mut opened_pids = Vec::<u32>::new();
+    let mut visibility_changed_pids = Vec::<u32>::new();
 
     {
       let mut state = self.state.lock().map_err(|_| "failed to lock recorder state".to_string())?;
@@ -377,6 +372,7 @@ impl RecorderHandle {
         if let Some(existing) = state.tracked_processes.get_mut(pid) {
           if let Some(action) = refresh_process_visibility(existing, process.is_hidden, sampled_at) {
             emitted_events.push(build_event(existing.app.clone(), action, sampled_at));
+            visibility_changed_pids.push(*pid);
           }
         } else if !process.is_hidden {
           let mut tracked = process.clone();
@@ -409,7 +405,7 @@ impl RecorderHandle {
             if process.last_foreground_at.is_none() {
               process.last_foreground_at = Some(sampled_at);
             }
-            if should_emit_wake_event(&opened_pids, foreground_pid) {
+            if should_emit_wake_event(&opened_pids, &visibility_changed_pids, foreground_pid) {
               emitted_events.push(build_event(process.app.clone(), EventAction::Wake, sampled_at));
             }
           }
@@ -518,7 +514,9 @@ fn append_event_record(path: &Path, record: &EventRecord) -> Result<(), String> 
 
 fn should_persist_event_record(record: &EventRecord) -> bool {
   match record.action {
-    EventAction::Load | EventAction::Open => !record.app.window_title.trim().is_empty(),
+    EventAction::Load | EventAction::Open => {
+      !record.app.process_name.trim().is_empty() && !record.app.display_name.trim().is_empty()
+    },
     _ => true
   }
 }
@@ -799,7 +797,7 @@ fn refresh_process_visibility(
     if process.visible_since.is_none() {
       process.visible_since = Some(sampled_at);
     }
-    None
+    Some(EventAction::Wake)
   }
 }
 
@@ -910,8 +908,8 @@ fn list_running_apps<'a>(
   items
 }
 
-fn should_emit_wake_event(opened_pids: &[u32], foreground_pid: u32) -> bool {
-  !opened_pids.contains(&foreground_pid)
+fn should_emit_wake_event(opened_pids: &[u32], visibility_changed_pids: &[u32], foreground_pid: u32) -> bool {
+  !opened_pids.contains(&foreground_pid) && !visibility_changed_pids.contains(&foreground_pid)
 }
 
 fn build_load_events<'a>(
@@ -1375,7 +1373,7 @@ mod tests {
   }
 
   #[test]
-  fn refresh_process_visibility_showing_restores_visible_since_without_event() {
+  fn refresh_process_visibility_showing_restores_visible_since_and_emits_wake() {
     let start = Utc::now() - ChronoDuration::seconds(120);
     let mut process = sample_process(start);
     process.is_hidden = true;
@@ -1385,7 +1383,7 @@ mod tests {
 
     let action = refresh_process_visibility(&mut process, false, sampled_at);
 
-    assert_eq!(action, None);
+    assert_eq!(action, Some(EventAction::Wake));
     assert!(!process.is_hidden);
     assert_eq!(process.visible_since, Some(sampled_at));
     assert_eq!(process.accumulated_visible_secs, 30);
@@ -1393,8 +1391,10 @@ mod tests {
 
   #[test]
   fn should_emit_wake_event_is_false_for_newly_opened_foreground_app() {
-    assert!(!should_emit_wake_event(&[7, 9], 7));
-    assert!(should_emit_wake_event(&[7, 9], 11));
+    assert!(!should_emit_wake_event(&[7, 9], &[], 7));
+    assert!(should_emit_wake_event(&[7, 9], &[], 11));
+    // 对于刚从隐藏变为可见的应用，不应该重复触发
+    assert!(!should_emit_wake_event(&[], &[7, 9], 7));
   }
 
   #[test]
