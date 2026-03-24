@@ -145,7 +145,8 @@ struct AggregatedAppUsage {
 struct RecorderState {
   tracked_processes: HashMap<u32, TrackedProcess>,
   foreground_pid: Option<u32>,
-  last_sampled_at: DateTime<Utc>
+  last_sampled_at: DateTime<Utc>,
+  session_started_at: DateTime<Utc>
 }
 
 pub struct RecorderHandle {
@@ -170,13 +171,15 @@ impl RecorderHandle {
     ensure_file(&event_log_path).map_err(|e| format!("failed to initialize event log file: {e}"))?;
     reset_file(&event_log_path)?;
     let (tracked_processes, foreground_pid) = seed_tracked_processes()?;
+    let session_started_at = Utc::now();
 
     let recorder = Self {
       app_handle: app_handle.clone(),
       state: Arc::new(Mutex::new(RecorderState {
         tracked_processes,
         foreground_pid,
-        last_sampled_at: Utc::now()
+        last_sampled_at: session_started_at,
+        session_started_at
       })),
       usage_log_path,
       event_log_path
@@ -242,13 +245,13 @@ impl RecorderHandle {
   }
 
   pub fn get_recent_records(&self, limit: usize) -> Result<Vec<EventRecord>, String> {
-    let sampled_after = self
+    let session_started_at = self
       .state
       .lock()
       .map_err(|_| "failed to lock recorder state".to_string())?
-      .last_sampled_at;
+      .session_started_at;
     let mut records = load_event_records(&self.event_log_path)?;
-    records.retain(|record| record.occurred_at >= sampled_after);
+    records.retain(|record| record.occurred_at >= session_started_at);
     records.sort_by(|a, b| b.occurred_at.cmp(&a.occurred_at));
     records.truncate(limit);
     Ok(records)
@@ -384,8 +387,11 @@ impl RecorderHandle {
           tracked.visible_since = if tracked.is_hidden { None } else { Some(sampled_at) };
           tracked.last_foreground_at = None;
           state.tracked_processes.insert(*pid, tracked);
-          opened_pids.push(*pid);
-          emitted_events.push(build_event(process.app.clone(), EventAction::Open, sampled_at));
+          let event = build_event(process.app.clone(), EventAction::Open, sampled_at);
+          if should_persist_event_record(&event) {
+            opened_pids.push(*pid);
+          }
+          emitted_events.push(event);
         }
       }
 
@@ -957,7 +963,7 @@ unsafe extern "system" fn enum_windows_collect_processes(hwnd: HWND, lparam: LPA
       let app = AppIdentity {
         process_name: process_name.clone(),
         display_name,
-        window_title: String::new()
+        window_title: title.clone()
       };
       processes
         .entry(process_id)
@@ -965,6 +971,9 @@ unsafe extern "system" fn enum_windows_collect_processes(hwnd: HWND, lparam: LPA
           process.is_hidden = process.is_hidden && !is_visible;
           if process.app.display_name.trim().is_empty() && !app.display_name.trim().is_empty() {
             process.app.display_name = app.display_name.clone();
+          }
+          if process.app.window_title.trim().is_empty() && !app.window_title.trim().is_empty() {
+            process.app.window_title = app.window_title.clone();
           }
         })
         .or_insert(TrackedProcess {
